@@ -1,6 +1,5 @@
-
-flask
+Flask
+requests
 yfinance
 pandas
-requests
-gunicorn
+matplotlib
