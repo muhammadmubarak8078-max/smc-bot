@@ -126,7 +126,7 @@ def send_photo_with_caption(photo_bytes, caption, chat_id=None):
         return False
 
 # ==========================================
-# CHART IMAGE GENERATOR - LIKE YOUR PHOTO
+# HELPERS
 # ==========================================
 
 def get_decimals(sym):
@@ -140,8 +140,11 @@ def format_price(sym, price):
     dec = get_decimals(sym)
     return f"{price:.{dec}f}"
 
-def generate_chart_image(sym, df, sig, entry, sl, tp1):
-    # Use last 80 candles - like TradingView screenshot
+# ==========================================
+# CHART IMAGE GENERATOR - LIKE YOUR PHOTO
+# ==========================================
+
+def generate_chart_image(sym, df, sig, entry, sl, tp1, fvg_top=None, fvg_bottom=None):
     data = df.tail(80).copy()
     fig, ax = plt.subplots(figsize=(10, 6))
     fig.patch.set_facecolor("#0B0E11")
@@ -157,13 +160,16 @@ def generate_chart_image(sym, df, sig, entry, sl, tp1):
         ax.plot([i, i], [l, h], color=color, linewidth=1)
         ax.add_patch(plt.Rectangle((i-0.4, min(o, c)), 0.8, abs(c-o) if abs(c-o) > 0 else 0.00001, color=color))
 
-    # Lines like your photo
-    ax.axhline(entry, color="white", linestyle="--", linewidth=1.2, label=f"Entry {format_price(sym, entry)}")
+    # FVG zone - shaded area where entry dey
+    if fvg_top is not None and fvg_bottom is not None:
+        ax.axhspan(min(fvg_top, fvg_bottom), max(fvg_top, fvg_bottom), color="#2962FF", alpha=0.18, label="FVG Entry Zone")
+
+    ax.axhline(entry, color="white", linestyle="--", linewidth=1.2, label=f"Entry (FVG) {format_price(sym, entry)}")
     ax.axhline(tp1, color="#26A69A", linestyle="-", linewidth=1.6, label=f"TP {format_price(sym, tp1)}")
     ax.axhline(sl, color="#EF5350", linestyle="-", linewidth=1.6, label=f"SL {format_price(sym, sl)}")
 
     txt = "SHORT" if sig == "SELL" else "LONG"
-    ax.set_title(f"{sym} - {txt} | SMC AI 3.0 - 15M", color="white", fontsize=14, fontweight="bold")
+    ax.set_title(f"{sym} - {txt} | SMC AI 3.0 - 15M | Entry = FVG, SL = Sweep + Buffer", color="white", fontsize=12, fontweight="bold")
     ax.tick_params(colors="white", labelsize=8)
     for spine in ax.spines.values():
         spine.set_color("#333")
@@ -177,13 +183,11 @@ def generate_chart_image(sym, df, sig, entry, sl, tp1):
     buf.seek(0)
     return buf
 
-def build_signal_caption(sym, analysis, sl, tp1, tp2, tp3, price, news_data):
-    headlines, bias, bias_text, high_impact, impact_reason = news_data
+def build_signal_caption(sym, analysis, entry, sl, tp1, tp2, tp3, news_data):
     sig = analysis["signal"]
     direction_text = "SHORT" if sig == "SELL" else "LONG"
     results = analysis.get("results", {})
     entry_info = results.get("15m", {}).get("entry", {})
-    # Display symbol like MEME/USDT style - for forex use XAUUSD etc
     display = sym
     if sym == "XAUUSD":
         display = "XAUUSD / GOLD"
@@ -195,7 +199,8 @@ def build_signal_caption(sym, analysis, sl, tp1, tp2, tp3, price, news_data):
     caption = (
         f"{direction_text}\n\n"
         f"{display}\n\n"
-        f"Market Price\n\n"
+        f"Entry: {format_price(sym, entry)} (FVG Zone - Wait for Retest)\n"
+        f"Market Price: {format_price(sym, results.get('15m', {}).get('analysis', {}).get('price', entry))}\n\n"
         f"Leverage: 10X\n\n"
         f"TP: {format_price(sym, tp1)}\n"
         f"TP2: {format_price(sym, tp2)}\n"
@@ -216,15 +221,17 @@ def send_signal_with_chart(sym, analysis, news_data, chat_id=None):
         results = analysis.get("results", {})
         sig = analysis["signal"]
         m15 = results["15m"]["analysis"]
-        entry = results["15m"]["entry"]
-        price = m15["price"]
-        sl, tp1, tp2, tp3, _, _ = calc_sltp(sym, sig, price, entry.get("swing_low"), entry.get("swing_high"))
+        entry_info = results["15m"]["entry"]
+        # FIX: Use FVG entry, not market chase price
+        entry = entry_info.get("fvg_entry") or m15["price"]
+        fvg_top = entry_info.get("fvg_top")
+        fvg_bottom = entry_info.get("fvg_bottom")
+        sl, tp1, tp2, tp3, _, _ = calc_sltp(sym, sig, entry, entry_info.get("swing_low"), entry_info.get("swing_high"))
         df_15m = results["15m"]["df"]
-        chart = generate_chart_image(sym, df_15m, sig, price, sl, tp1)
-        caption = build_signal_caption(sym, analysis, sl, tp1, tp2, tp3, price, news_data)
+        chart = generate_chart_image(sym, df_15m, sig, entry, sl, tp1, fvg_top, fvg_bottom)
+        caption = build_signal_caption(sym, analysis, entry, sl, tp1, tp2, tp3, news_data)
         ok = send_photo_with_caption(chart, caption, chat_id)
         if not ok:
-            # Fallback to text if photo fails
             logger.warning("Photo failed, falling back to text for %s", sym)
             return send(caption, chat_id)
         return ok
@@ -333,7 +340,7 @@ def analyze_trend(df):
     return {"trend": trend, "price": price, "ema20": float(ema20), "ema50": float(ema50), "bos": bos, "swing_high": swing_high, "swing_low": swing_low, "last": data.iloc[-1], "data": data}
 
 # ==========================================
-# 15M SMC ENTRY CONFIRMATION
+# 15M SMC ENTRY CONFIRMATION - WITH FVG ENTRY FIX
 # ==========================================
 
 def analyze_15m_entry(df, direction):
@@ -341,7 +348,7 @@ def analyze_15m_entry(df, direction):
         raise ValueError("Insufficient 15M candles")
     data = df.iloc[:-1].copy()
     trend_info = analyze_trend(df)
-    result = {"confirmed": False, "reason": "", "trend_info": trend_info, "liquidity": "NO SWEEP", "bos": "NO BOS", "fvg": "NO FVG", "swing_high": None, "swing_low": None}
+    result = {"confirmed": False, "reason": "", "trend_info": trend_info, "liquidity": "NO SWEEP", "bos": "NO BOS", "fvg": "NO FVG", "swing_high": None, "swing_low": None, "fvg_entry": None, "fvg_top": None, "fvg_bottom": None}
     if trend_info["trend"] != direction:
         result["reason"] = "15M trend does not agree"
         return result
@@ -394,7 +401,20 @@ def analyze_15m_entry(df, direction):
         result["fvg"] = "BEARISH FVG"
     fvg_confirmed = bullish_fvg if direction == "BULLISH" else bearish_fvg
     result["confirmed"] = fvg_confirmed
-    result["reason"] = "Liquidity sweep, BOS and post-BOS matching FVG confirmed" if fvg_confirmed else "Waiting for matching post-BOS FVG"
+    if fvg_confirmed:
+        result["reason"] = "Liquidity sweep, BOS and post-BOS matching FVG confirmed"
+        # FIX: Calculate FVG entry zone - wait for retest, no chase
+        if direction == "BULLISH":
+            fvg_top = float(candle["Low"])
+            fvg_bottom = float(third["High"])
+        else:
+            fvg_top = float(third["Low"])
+            fvg_bottom = float(candle["High"])
+        result["fvg_top"] = fvg_top
+        result["fvg_bottom"] = fvg_bottom
+        result["fvg_entry"] = (fvg_top + fvg_bottom) / 2
+    else:
+        result["reason"] = "Waiting for matching post-BOS FVG"
     return result
 
 # ==========================================
@@ -441,46 +461,44 @@ def get_news_ai(sym):
         return [], "⚪ NEWS UNKNOWN", "News unavailable", False, ""
 
 # ==========================================
-# STOP LOSS AND TAKE PROFIT CALCULATION
+# STOP LOSS AND TAKE PROFIT - FIXED VERSION
+# OLD BUG: sl = entry * 1.006 (0.6% fake SL) = always hit SL
+# NEW: SL = real sweep high/low + buffer, min 0.15% away, no fake cap
 # ==========================================
 
 def calc_sltp(sym, sig, entry, swing_low, swing_high):
     if entry is None or entry <= 0:
         raise ValueError("Invalid entry reference price")
+
+    if sym == "XAUUSD":
+        buffer = 4.0
+    elif sym == "BTCUSD":
+        buffer = 150.0
+    elif sym == "USDJPY":
+        buffer = 0.12
+    else:
+        buffer = entry * 0.0008
+
     if sig == "BUY":
         if swing_low is None:
             raise ValueError("Missing swing low for BUY calculation")
-        if sym == "XAUUSD":
-            buffer = 3.0
-        elif sym == "BTCUSD":
-            buffer = 80.0
-        elif sym == "USDJPY":
-            buffer = 0.08
-        else:
-            buffer = entry * 0.0003
         sl = float(swing_low) - buffer
-        if sl <= 0 or sl >= entry or entry - sl > entry * 0.012:
-            sl = entry * 0.994
+        min_risk = entry * 0.0015
+        if entry - sl < min_risk:
+            sl = entry - min_risk
         risk = entry - sl
         tp1 = entry + risk * 1.5; tp2 = entry + risk * 2.5; tp3 = entry + risk * 4.0
-        reason = "Below reference swing low"
+        reason = "Below sweep low (real structure)"
     elif sig == "SELL":
         if swing_high is None:
             raise ValueError("Missing swing high for SELL calculation")
-        if sym == "XAUUSD":
-            buffer = 3.0
-        elif sym == "BTCUSD":
-            buffer = 80.0
-        elif sym == "USDJPY":
-            buffer = 0.08
-        else:
-            buffer = entry * 0.0003
         sl = float(swing_high) + buffer
-        if sl <= entry or sl - entry > entry * 0.012:
-            sl = entry * 1.006
+        min_risk = entry * 0.0015
+        if sl - entry < min_risk:
+            sl = entry + min_risk
         risk = sl - entry
         tp1 = entry - risk * 1.5; tp2 = entry - risk * 2.5; tp3 = entry - risk * 4.0
-        reason = "Above reference swing high"
+        reason = "Above sweep high (real structure)"
     else:
         raise ValueError("Signal must be BUY or SELL")
     return sl, tp1, tp2, tp3, reason, risk
@@ -520,7 +538,7 @@ def analyze_mtf(sym):
     return {"signal": signal, "status": "ALL TIMEFRAMES CONFIRMED", "reason": "4H + 1H + 15M confirmation passed", "results": results}
 
 # ==========================================
-# SIGNAL MESSAGE FORMATTER - kept for /news fallback + text
+# SIGNAL MESSAGE FORMATTER - text fallback
 # ==========================================
 
 def format_mtf_message(sym, analysis, news_data):
@@ -549,7 +567,8 @@ def format_mtf_message(sym, analysis, news_data):
         msg += f"\n🚫 <b>NO TRADE</b>\nReason: {html.escape(str(analysis.get('reason', 'No setup')))}\n\nWaiting for all timeframes to agree."
         return msg
     sig = analysis["signal"]; m15 = results["15m"]["analysis"]; entry = results["15m"]["entry"]
-    price = m15["price"]; swing_high = entry.get("swing_high"); swing_low = entry.get("swing_low")
+    price = entry.get("fvg_entry") or m15["price"]
+    swing_high = entry.get("swing_high"); swing_low = entry.get("swing_low")
     try:
         sl, tp1, tp2, tp3, sl_reason, risk = calc_sltp(sym, sig, price, swing_low, swing_high)
     except Exception as exc:
@@ -560,14 +579,14 @@ def format_mtf_message(sym, analysis, news_data):
     msg += (
         f"\n{emoji} <b>CONFIRMED SIGNAL: {sig}</b>\n\n"
         "<b>CONFIRMATION CHECK:</b>\n✅ 4H main trend confirmed\n✅ 1H trend agrees with 4H\n✅ 15M trend agrees\n✅ 15M liquidity sweep confirmed\n✅ 15M BOS confirmed after sweep\n✅ 15M post-BOS FVG confirmed\n\n"
-        f"<b>ILLUSTRATIVE PRICE LEVELS:</b>\nEntry reference: {price:.{dec}f}\nStop Loss: {sl:.{dec}f}\nTP1: {tp1:.{dec}f}\nTP2: {tp2:.{dec}f}\nTP3: {tp3:.{dec}f}\n\n"
+        f"<b>ILLUSTRATIVE PRICE LEVELS:</b>\nEntry (FVG): {price:.{dec}f}\nStop Loss: {sl:.{dec}f}\nTP1: {tp1:.{dec}f}\nTP2: {tp2:.{dec}f}\nTP3: {tp3:.{dec}f}\n\n"
         f"SL reasoning: {html.escape(sl_reason)}\nPlanned price distance: {risk:.{dec}f}\n\n"
         "⚠️ Educational analysis only. These are estimates, not guaranteed prices or returns. Test with historical data or a demo environment."
     )
     return msg
 
 # ==========================================
-# AUTOMATIC MARKET SCANNER - NOW WITH CHART PHOTO
+# AUTOMATIC MARKET SCANNER - WITH CHART PHOTO
 # ==========================================
 
 def remember_signal(key):
@@ -588,7 +607,6 @@ def auto_scanner():
                         candle_time = str(completed_data.index[-1])
                         key = (sym, analysis["signal"], candle_time)
                         if key not in last_sent_signals:
-                            # NEW: Send chart photo + caption like your screenshot
                             if send_signal_with_chart(sym, analysis, news_data):
                                 remember_signal(key)
                             time.sleep(1)
@@ -657,6 +675,7 @@ def webhook():
                 "/signal XAUUSD\n/signal BTCUSD\n/signal EURUSD\n/signal GBPUSD\n/signal NZDUSD\n/signal USDJPY\n"
                 "/news XAUUSD\n\n"
                 "Signals now come with chart picture + SHORT/LONG, TP, SL, Leverage.\n"
+                "Entry = FVG retest, SL = Sweep + Buffer (fixed).\n"
                 "Signals-only. No automatic trade execution.",
                 cid
             )
@@ -682,13 +701,11 @@ def webhook():
                 send(f"⏳ Checking {sym} on 4H, 1H and 15M...", cid)
                 news_data = get_news_ai(sym)
                 analysis = analyze_mtf(sym)
-                # If high impact news, send text warning
                 if news_data[3]:
                     send(f"🚫 <b>NO TRADE - {sym}</b>\n{news_data[4]}", cid)
                 elif not analysis.get("signal"):
                     send(f"🚫 <b>NO TRADE - {sym}</b>\nReason: {html.escape(str(analysis.get('reason','No setup')))}", cid)
                 else:
-                    # NEW: Send chart photo for manual /signal too
                     send_signal_with_chart(sym, analysis, news_data, cid)
 
         else:
